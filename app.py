@@ -393,3 +393,99 @@ try:
 
 except (OSError, ValueError, KeyError, pd.errors.ParserError) as error:
     st.error(f"チャネル分析のデータを読み込めませんでした：{error}")
+
+st.divider()
+st.header("データの更新")
+st.caption(
+    "CSV4種類をまとめて選択してください。現在のデータを全件置き換えます。"
+    "過去分を残す場合は、過去分を含むCSVを用意してください。"
+)
+
+from io import BytesIO
+from datetime import datetime, timezone
+import shutil
+
+from data_checks import SPECS, validate_csv
+
+uploaded = st.file_uploader(
+    "更新するCSV4種類",
+    type=["csv"],
+    accept_multiple_files=True,
+)
+
+if st.button("検証して更新", disabled=not uploaded):
+    try:
+        names = [file.name for file in uploaded]
+        if len(names) != len(set(names)):
+            raise ValueError("同じファイル名が複数選択されています。")
+        if set(names) != set(SPECS):
+            raise ValueError(
+                "course_master.csv、applications_daily.csv、"
+                "ads_daily.csv、ga4_daily.csvの4種類を選択してください。"
+            )
+
+        payloads = {file.name: file.getvalue() for file in uploaded}
+        frames = {
+            name: validate_csv(BytesIO(content), name)
+            for name, content in payloads.items()
+        }
+
+        new_master = frames["course_master.csv"]
+        for name in ["applications_daily.csv", "ads_daily.csv"]:
+            checked_rows = frames[name].merge(
+                new_master[
+                    [
+                        "course_id", "term_id",
+                        "recruitment_start", "recruitment_end",
+                    ]
+                ],
+                on=["course_id", "term_id"],
+                how="left",
+                validate="many_to_one",
+                indicator=True,
+            )
+            if checked_rows["_merge"].ne("both").any():
+                raise ValueError(f"{name}: マスタにない講座・募集回があります。")
+            if (
+                checked_rows["date"].lt(checked_rows["recruitment_start"])
+                | checked_rows["date"].gt(checked_rows["recruitment_end"])
+            ).any():
+                raise ValueError(f"{name}: 募集期間外のデータがあります。")
+
+        if not frames["ga4_daily.csv"]["landingPage"].isin(
+            new_master["landing_page"]
+        ).all():
+            raise ValueError("GA4にマスタ未登録のLPがあります。")
+
+        if not frames["ads_daily.csv"]["platform"].isin(
+            ["Google広告", "Meta広告", "X広告"]
+        ).all():
+            raise ValueError("未対応の広告媒体があります。")
+
+        # 検証がすべて完了してから、元データをバックアップする。
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = DATA_DIR / "backups" / stamp
+        backup.mkdir(parents=True, exist_ok=False)
+
+        for name in SPECS:
+            shutil.copy2(DATA_DIR / name, backup / name)
+
+        try:
+            for name, content in payloads.items():
+                (DATA_DIR / name).write_bytes(content)
+        except OSError:
+            for name in SPECS:
+                shutil.copy2(backup / name, DATA_DIR / name)
+            raise
+
+        st.success(
+            "4種類のCSVを更新しました。上の表示を更新するには、"
+            "下の「最新データで再表示」を押してください。"
+        )
+        st.caption(f"更新前のデータ保存先：data/backups/{stamp}")
+
+    except (OSError, ValueError, KeyError, UnicodeError) as error:
+        st.error(f"更新できませんでした：{error}")
+
+if st.button("最新データで再表示"):
+    st.rerun()

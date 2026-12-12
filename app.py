@@ -193,3 +193,203 @@ with st.expander("数値と進捗判定の定義"):
 - 合計値には、選択した講座の過去の募集回も含みます。
 """
     )
+
+st.divider()
+st.header("チャネル別の分析")
+
+try:
+    ga4 = pd.read_csv(DATA_DIR / "ga4_daily.csv", dtype={"date": str})
+    ads = pd.read_csv(DATA_DIR / "ads_daily.csv")
+
+    ga4["date"] = pd.to_datetime(
+        ga4["date"], format="%Y%m%d", errors="raise"
+    )
+    ads["date"] = pd.to_datetime(ads["date"], errors="raise")
+
+    ga4["channel"] = ga4["sessionDefaultChannelGroup"]
+    ads["channel"] = ads["platform"].map(
+        {
+            "Google広告": "Paid Search",
+            "Meta広告": "Paid Social",
+            "X広告": "Paid Social",
+        }
+    )
+    if ads["channel"].isna().any():
+        raise ValueError("対応するチャネルが未設定の広告媒体があります。")
+
+    analytics_master = master.loc[
+        master["course_name"].isin(courses)
+    ].copy()
+    analytics_master["label"] = (
+        analytics_master["course_name"]
+        + " / "
+        + analytics_master["term_id"]
+    )
+
+    selected_label = st.selectbox(
+        "分析する講座・募集回",
+        analytics_master["label"].tolist(),
+    )
+    selected = analytics_master.loc[
+        analytics_master["label"] == selected_label
+    ].iloc[0]
+
+    period_start = selected["recruitment_start"]
+    period_end = min(selected["recruitment_end"], AS_OF)
+
+    if period_start > period_end:
+        st.info("この募集回は、基準日時点では募集開始前です。")
+    else:
+        dates = st.date_input(
+            "分析期間",
+            value=(period_start.date(), period_end.date()),
+            min_value=period_start.date(),
+            max_value=period_end.date(),
+        )
+
+        if len(dates) != 2:
+            st.info("開始日と終了日の両方を選んでください。")
+        else:
+            start, end = [pd.Timestamp(value) for value in dates]
+
+            traffic = ga4.loc[
+                (ga4["landingPage"] == selected["landing_page"])
+                & ga4["date"].between(start, end)
+            ].copy()
+
+            spending = ads.loc[
+                (ads["course_id"] == selected["course_id"])
+                & (ads["term_id"] == selected["term_id"])
+                & ads["date"].between(start, end)
+            ].copy()
+
+            available_channels = sorted(
+                set(traffic["channel"]) | set(spending["channel"])
+            )
+            channels = st.multiselect(
+                "分析するチャネル",
+                options=available_channels,
+                default=available_channels,
+            )
+
+            traffic = traffic.loc[traffic["channel"].isin(channels)]
+            spending = spending.loc[spending["channel"].isin(channels)]
+
+            traffic_daily = traffic.groupby(
+                ["date", "channel"], as_index=False
+            ).agg(
+                sessions=("sessions", "sum"),
+                applications=("keyEvents_application_submit", "sum"),
+            )
+            spending_daily = spending.groupby(
+                ["date", "channel"], as_index=False
+            ).agg(cost_jpy=("cost_jpy", "sum"))
+
+            daily = traffic_daily.merge(
+                spending_daily,
+                on=["date", "channel"],
+                how="outer",
+                validate="one_to_one",
+            )
+
+            if daily.empty:
+                st.info("選択した条件にデータがありません。")
+            else:
+                # 片方だけに存在する日は、欠けた数値を0と断定しない。
+                # CPAは両方のデータがある有料チャネルだけで計算する。
+                paid = daily["channel"].isin(
+                    ["Paid Search", "Paid Social"]
+                )
+                daily["CVR（%）"] = (
+                    daily["applications"]
+                    / daily["sessions"].where(daily["sessions"] > 0)
+                    * 100
+                )
+                daily["CPA（円）"] = (
+                    daily["cost_jpy"]
+                    / daily["applications"].where(
+                        daily["applications"] > 0
+                    )
+                ).where(paid)
+
+                if daily[
+                    ["sessions", "applications"]
+                ].isna().any(axis=1).any():
+                    st.warning(
+                        "広告実績はありますが、対応するGA4データが"
+                        "ない日があります。該当日のCVR・CPAは算出しません。"
+                    )
+
+                import plotly.express as px
+
+                metric = st.selectbox(
+                    "グラフに表示する指標",
+                    ["セッション数", "CVR（%）", "CPA（円）"],
+                )
+                y_column = (
+                    "sessions" if metric == "セッション数" else metric
+                )
+
+                chart = px.line(
+                    daily.sort_values(["channel", "date"]),
+                    x="date",
+                    y=y_column,
+                    color="channel",
+                    markers=True,
+                    labels={
+                        "date": "日付",
+                        "channel": "チャネル",
+                        y_column: metric,
+                    },
+                )
+                chart.update_traces(connectgaps=False)
+                st.plotly_chart(chart)
+
+                st.caption(
+                    "欠損値・分母0の指標は空欄です。"
+                    "自然流入など広告対象外のCPAは算出しません。"
+                )
+
+                table = daily.rename(
+                    columns={
+                        "date": "日付",
+                        "channel": "チャネル",
+                        "sessions": "セッション数",
+                        "applications": "GA4申込数",
+                        "cost_jpy": "広告費（円）",
+                    }
+                ).sort_values(["日付", "チャネル"])
+                table["日付"] = table["日付"].dt.strftime("%Y-%m-%d")
+
+                st.dataframe(
+                    table[
+                        [
+                            "日付",
+                            "チャネル",
+                            "セッション数",
+                            "GA4申込数",
+                            "広告費（円）",
+                            "CVR（%）",
+                            "CPA（円）",
+                        ]
+                    ],
+                    hide_index=True,
+                )
+
+                with st.expander("チャネル分析の指標の定義"):
+                    st.markdown(
+                        """
+- **セッション数**：GA4のsessions。LPへのアクセスの指標です。
+- **CVR**：GA4の申込完了イベント数 ÷ セッション数 × 100。
+- **CPA**：同じ日・募集回・有料チャネルの広告費 ÷ GA4の申込完了イベント数。
+- Google広告をPaid Search、Meta広告とX広告をPaid Socialに対応させます。
+- 広告媒体のplatform_conversionsは、このCPAの分母には使いません。
+- 申込システムの実数にはチャネル情報がないため、
+  チャネル分析にはGA4の申込数を使います。
+- 表のCPAは日別の値です。期間全体のCPAを求める場合、
+  日別CPAの平均ではなく、期間の広告費合計 ÷ 申込数合計で計算します。
+"""
+                    )
+
+except (OSError, ValueError, KeyError, pd.errors.ParserError) as error:
+    st.error(f"チャネル分析のデータを読み込めませんでした：{error}")

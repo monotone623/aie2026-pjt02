@@ -5,6 +5,8 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from data_checks import validate_csv
+
 DATA_DIR = Path(__file__).resolve().parent / "data"
 AS_OF = pd.Timestamp("2026-10-31")
 
@@ -13,8 +15,8 @@ st.title("講座募集ダッシュボード")
 st.caption("架空の配布データを使用しています。集計基準日：2026年10月31日")
 
 try:
-    master = pd.read_csv(DATA_DIR / "course_master.csv")
-    applications = pd.read_csv(DATA_DIR / "applications_daily.csv")
+    master = validate_csv(DATA_DIR / "course_master.csv", "course_master.csv")
+    applications = validate_csv(DATA_DIR / "applications_daily.csv", "applications_daily.csv")
 
     for column in ["recruitment_start", "recruitment_end"]:
         master[column] = pd.to_datetime(master[column], errors="raise")
@@ -94,10 +96,10 @@ try:
 
     summary["基準日時点の目安（件）"] = (
         summary["target_applications"] * elapsed_days / total_days
-    ).round(1)
+    )
     summary["目安との差（件）"] = (
         summary["applications"] - summary["基準日時点の目安（件）"]
-    ).round(1)
+    )
 
     def progress_status(row):
         if AS_OF < row["recruitment_start"]:
@@ -198,8 +200,8 @@ st.divider()
 st.header("チャネル別の分析")
 
 try:
-    ga4 = pd.read_csv(DATA_DIR / "ga4_daily.csv", dtype={"date": str})
-    ads = pd.read_csv(DATA_DIR / "ads_daily.csv")
+    ga4 = validate_csv(DATA_DIR / "ga4_daily.csv", "ga4_daily.csv")
+    ads = validate_csv(DATA_DIR / "ads_daily.csv", "ads_daily.csv")
 
     ga4["date"] = pd.to_datetime(
         ga4["date"], format="%Y%m%d", errors="raise"
@@ -305,7 +307,7 @@ try:
                     / daily["sessions"].where(daily["sessions"] > 0)
                     * 100
                 )
-                daily["CPA（円）"] = (
+                daily["参考CPA（円）"] = (
                     daily["cost_jpy"]
                     / daily["applications"].where(
                         daily["applications"] > 0
@@ -324,14 +326,24 @@ try:
 
                 metric = st.selectbox(
                     "グラフに表示する指標",
-                    ["セッション数", "CVR（%）", "CPA（円）"],
+                    ["セッション数", "CVR（%）", "参考CPA（円）"],
                 )
                 y_column = (
                     "sessions" if metric == "セッション数" else metric
                 )
 
+                # 日付の行自体がない箇所も欠測として残す。
+                chart_index = pd.MultiIndex.from_product(
+                    [pd.date_range(start, end), channels],
+                    names=["date", "channel"],
+                )
+                chart_daily = (
+                    daily.set_index(["date", "channel"])
+                    .reindex(chart_index)
+                    .reset_index()
+                )
                 chart = px.line(
-                    daily.sort_values(["channel", "date"]),
+                    chart_daily.sort_values(["channel", "date"]),
                     x="date",
                     y=y_column,
                     color="channel",
@@ -370,7 +382,7 @@ try:
                             "GA4申込数",
                             "広告費（円）",
                             "CVR（%）",
-                            "CPA（円）",
+                            "参考CPA（円）",
                         ]
                     ],
                     hide_index=True,
@@ -381,7 +393,9 @@ try:
                         """
 - **セッション数**：GA4のsessions。LPへのアクセスの指標です。
 - **CVR**：GA4の申込完了イベント数 ÷ セッション数 × 100。
-- **CPA**：同じ日・募集回・有料チャネルの広告費 ÷ GA4の申込完了イベント数。
+- **参考CPA**：同じ日・募集回・有料チャネルの広告費 ÷ GA4の申込完了イベント数。
+- 本申込のチャネル別実数は取得できないため、GA4イベントを代理指標として使用しています。
+  本申込1件あたりの獲得単価ではなく、計測漏れや計測方法の違いの影響を受けます。
 - Google広告をPaid Search、Meta広告とX広告をPaid Socialに対応させます。
 - 広告媒体のplatform_conversionsは、このCPAの分母には使いません。
 - 申込システムの実数にはチャネル情報がないため、
